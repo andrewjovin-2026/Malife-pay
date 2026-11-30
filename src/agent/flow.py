@@ -5,6 +5,7 @@ from typing import Dict, Optional
 from src.agent.contacts import Contact, ContactBook, build_default_contact_book
 from src.providers.sandbox import SandboxProvider
 from src.security.audit_logger import TransactionEventLogger
+from src.security.guardrails import PaymentSecurityGuardrails
 
 try:
     from src.agent.parser import parse_conversational_command as _external_parser
@@ -102,7 +103,7 @@ def _extract_command(text: str) -> _ParsedCommand:
 
 
 class ConversationalPaymentEngine:
-    """Self-contained conversational payment layer over contacts, parser, validator, audit logger, and sandbox provider."""
+    """Self-contained conversational payment layer with security guardrails, audit logging, and sandbox provider."""
 
     CONFIRM_WORDS = {"ndiyo", "ndio", "yes", "y", "ok", "okay", "sawa", "poa", "tuma", "confirm"}
     CANCEL_WORDS = {"hapana", "no", "n", "cancel", "acha", "sitaki", "stop"}
@@ -113,12 +114,17 @@ class ConversationalPaymentEngine:
         provider: Optional[SandboxProvider] = None,
         validator: Optional[object] = None,
         event_logger: Optional[TransactionEventLogger] = None,
+        guardrails: Optional[PaymentSecurityGuardrails] = None,
         max_amount: float = 5_000_000.0,
     ) -> None:
         self.contact_book = contact_book or build_default_contact_book()
         self.provider = provider or SandboxProvider()
         self.validator = validator
         self.event_logger = event_logger or TransactionEventLogger()
+        self.guardrails = guardrails or PaymentSecurityGuardrails(
+            event_logger=self.event_logger,
+            max_amount=max_amount,
+        )
         self.max_amount = max_amount
         self._pending: Dict[str, _PendingPayment] = {}
 
@@ -147,7 +153,26 @@ class ConversationalPaymentEngine:
                 detail=detail,
             )
 
-    def _validate_transfer(self, contact: Contact, amount: float, currency: str) -> Optional[str]:
+    def _validate_transfer(
+        self,
+        session_id: str,
+        contact: Contact,
+        amount: float,
+        currency: str,
+        provider_name: str,
+    ) -> Optional[str]:
+        if self.guardrails is not None:
+            decision = self.guardrails.check_transfer_policy(
+                session_id=session_id,
+                recipient_name=contact.name,
+                recipient_phone=contact.phone,
+                amount=amount,
+                currency=currency,
+                provider=provider_name,
+            )
+            if not decision.allowed:
+                return decision.message
+
         if amount <= 0:
             return "Amount must be greater than zero. Weka kiasi kinachozidi sifuri."
         if amount > self.max_amount:
@@ -189,7 +214,14 @@ class ConversationalPaymentEngine:
         }
 
     def handle_message(self, user_message: str, session_id: str = "default") -> PaymentFlowResponse:
-        text = user_message.strip()
+        text, guard_decision = self.guardrails.sanitize_message(user_message, session_id=session_id)
+        if not guard_decision.allowed:
+            return PaymentFlowResponse(
+                status="error",
+                message=guard_decision.message,
+                session_id=session_id,
+            )
+
         lowered = text.lower()
 
         if session_id in self._pending:
@@ -197,6 +229,14 @@ class ConversationalPaymentEngine:
             if lowered in self.CONFIRM_WORDS:
                 del self._pending[session_id]
                 receipt = self._dispatch_provider(pending)
+                self.guardrails.mark_transfer_committed(
+                    session_id=session_id,
+                    recipient_name=pending.recipient.name,
+                    recipient_phone=pending.recipient.phone,
+                    amount=pending.amount,
+                    currency=pending.currency,
+                    provider=pending.provider_name,
+                )
                 self._log(
                     event_type="payment_completed",
                     session_id=session_id,
@@ -351,6 +391,7 @@ class ConversationalPaymentEngine:
 
         contact = lookup.contact
         assert contact is not None
+        provider_name = contact.provider or "sandbox"
 
         if parsed.amount is None:
             self._log(
@@ -360,7 +401,7 @@ class ConversationalPaymentEngine:
                 recipient_name=contact.name,
                 recipient_phone=contact.phone,
                 currency=parsed.currency,
-                provider=contact.provider,
+                provider=provider_name,
                 detail="missing_amount",
             )
             return PaymentFlowResponse(
@@ -373,10 +414,16 @@ class ConversationalPaymentEngine:
                 recipient_name=contact.name,
                 recipient_phone=contact.phone,
                 currency=parsed.currency,
-                provider=contact.provider,
+                provider=provider_name,
             )
 
-        validation_error = self._validate_transfer(contact, parsed.amount, parsed.currency)
+        validation_error = self._validate_transfer(
+            session_id=session_id,
+            contact=contact,
+            amount=parsed.amount,
+            currency=parsed.currency,
+            provider_name=provider_name,
+        )
         if validation_error:
             self._log(
                 event_type="payment_rejected",
@@ -386,7 +433,7 @@ class ConversationalPaymentEngine:
                 recipient_phone=contact.phone,
                 amount=parsed.amount,
                 currency=parsed.currency,
-                provider=contact.provider,
+                provider=provider_name,
                 detail=validation_error,
             )
             return PaymentFlowResponse(
@@ -397,10 +444,9 @@ class ConversationalPaymentEngine:
                 recipient_phone=contact.phone,
                 amount=parsed.amount,
                 currency=parsed.currency,
-                provider=contact.provider,
+                provider=provider_name,
             )
 
-        provider_name = contact.provider or "sandbox"
         self._pending[session_id] = _PendingPayment(
             recipient=contact,
             amount=parsed.amount,
