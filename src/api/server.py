@@ -1,8 +1,9 @@
 import json
 import sys
+from dataclasses import asdict, is_dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 if str(ROOT) not in sys.path:
@@ -11,12 +12,38 @@ if str(ROOT) not in sys.path:
 from src.agent.flow import ConversationalPaymentEngine
 
 
-def _normalize_replies(raw_reply: Any) -> List[str]:
+def _serialize_item(item: Any) -> Any:
+    if item is None or isinstance(item, (str, int, float, bool)):
+        return item
+    if is_dataclass(item) and not isinstance(item, type):
+        return asdict(item)
+    if isinstance(item, dict):
+        return {str(k): _serialize_item(v) for k, v in item.items()}
+    if isinstance(item, (list, tuple)):
+        return [_serialize_item(x) for x in item]
+    if hasattr(item, "__dict__"):
+        return {str(k): _serialize_item(v) for k, v in vars(item).items()}
+    return str(item)
+
+
+def _extract_replies_and_meta(raw_reply: Any) -> Tuple[List[str], List[Any]]:
     if raw_reply is None:
-        return []
-    if isinstance(raw_reply, (list, tuple)):
-        return [str(item) for item in raw_reply]
-    return [str(raw_reply)]
+        return [], []
+    items = list(raw_reply) if isinstance(raw_reply, (list, tuple)) else [raw_reply]
+
+    replies: List[str] = []
+    meta_items: List[Any] = []
+
+    for item in items:
+        meta_items.append(_serialize_item(item))
+        if isinstance(item, dict) and item.get("message") is not None:
+            replies.append(str(item["message"]))
+        elif getattr(item, "message", None) is not None:
+            replies.append(str(getattr(item, "message")))
+        else:
+            replies.append(str(item))
+
+    return replies, meta_items
 
 
 def create_handler(engine: ConversationalPaymentEngine):
@@ -67,7 +94,7 @@ def create_handler(engine: ConversationalPaymentEngine):
                 self._send_json(500, {"error": "engine_error", "detail": str(exc)})
                 return
 
-            replies = _normalize_replies(raw_reply)
+            replies, meta_items = _extract_replies_and_meta(raw_reply)
             self._send_json(
                 200,
                 {
@@ -75,6 +102,7 @@ def create_handler(engine: ConversationalPaymentEngine):
                     "channel": channel,
                     "messages": replies,
                     "reply_text": "\n".join(replies),
+                    "response_data": meta_items,
                 },
             )
 
