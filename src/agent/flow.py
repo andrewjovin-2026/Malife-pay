@@ -43,11 +43,76 @@ class _ParsedCommand:
 
 
 _SEND_RE = re.compile(r"\b(tuma|send|lipa|pay|transfer|hamisha)\b", re.IGNORECASE)
-_AMOUNT_RE = re.compile(r"(?<!\w)(\d{1,3}(?:,\d{3})+|\d+)(?:\s*(k))?(?!\w)", re.IGNORECASE)
+_PHONE_RE = re.compile(r"(?<!\d)(?:\+?255|0)[67]\d{8}(?!\d)")
+_AMOUNT_RE = re.compile(r"(?<!\w)(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)(?:\s*(k))?(?!\w)", re.IGNORECASE)
 _RECIPIENT_RE = re.compile(
-    r"\b(?:kwenda\s+kwa|kwa|to)\s+([a-zA-Z0-9\s._'-]+?)(?=\s+(?:kiasi|amount|ya|for|tzs|tsh|usd|\d)\b|$)",
+    r"\b(?:kwenda\s+kwa|kwenda|kwa|to)\s+([a-zA-Z0-9\s._'-]+?)(?=\s+(?:kiasi|amount|ya|for|tzs|tsh|usd)\b|$)",
     re.IGNORECASE,
 )
+
+_SWAHILI_UNITS = {
+    "moja": 1,
+    "mbili": 2,
+    "tatu": 3,
+    "nne": 4,
+    "tano": 5,
+    "sita": 6,
+    "saba": 7,
+    "nane": 8,
+    "tisa": 9,
+    "kumi": 10,
+    "ishirini": 20,
+    "thelathini": 30,
+    "arobaini": 40,
+    "hamsini": 50,
+    "sitini": 60,
+    "sabini": 70,
+    "themanini": 80,
+    "tisini": 90,
+    "mia": 100,
+    "laki": 100_000,
+    "milioni": 1_000_000,
+}
+
+
+def _normalize_phone(raw_phone: str) -> str:
+    digits = "".join(ch for ch in raw_phone if ch.isdigit())
+    if digits.startswith("0") and len(digits) == 10:
+        return "255" + digits[1:]
+    return digits
+
+
+def _parse_swahili_amount(lowered: str) -> Optional[float]:
+    # Mfano: "elfu kumi", "elfu tano", "elfu ishirini na tano", "elfu 10"
+    elfu_match = re.search(
+        r"\belfu\s+([a-z0-9]+(?:\s+(?:na\s+)?[a-z0-9]+)*)",
+        lowered,
+    )
+    if not elfu_match:
+        return None
+
+    phrase = elfu_match.group(1)
+    # Kata sehemu zinazohusu mpokeaji au sarafu zikijitokeza
+    phrase = re.split(r"\b(?:kwenda|kwa|to|tzs|tsh|usd)\b", phrase)[0].strip()
+    tokens = [tok for tok in re.split(r"[\s-]+", phrase) if tok and tok != "na"]
+    if not tokens:
+        return 1000.0
+
+    total = 0.0
+    consumed = False
+    for tok in tokens:
+        if tok.isdigit():
+            total += float(tok)
+            consumed = True
+        elif tok in _SWAHILI_UNITS:
+            total += float(_SWAHILI_UNITS[tok])
+            consumed = True
+        else:
+            break
+
+    if not consumed:
+        return None
+    return total * 1000.0
 
 
 def _fallback_parse(text: str) -> _ParsedCommand:
@@ -58,20 +123,30 @@ def _fallback_parse(text: str) -> _ParsedCommand:
     if not cleaned or not _SEND_RE.search(cleaned):
         return _ParsedCommand(intent="unknown", recipient=None, amount=None, currency=currency)
 
-    amount: Optional[float] = None
-    amt_match = _AMOUNT_RE.search(cleaned)
-    if amt_match:
-        val = float(amt_match.group(1).replace(",", ""))
-        if amt_match.group(2):
-            val *= 1000.0
-        amount = val
+    phone_match = _PHONE_RE.search(cleaned)
+    phone_str = phone_match.group(0) if phone_match else None
+
+    # Ondoa namba ya simu kabla ya kutafuta kiasi ili namba ya simu isichukuliwe kama kiasi
+    text_without_phone = _PHONE_RE.sub(" ", cleaned)
+
+    amount: Optional[float] = _parse_swahili_amount(text_without_phone.lower())
+    if amount is None:
+        amt_match = _AMOUNT_RE.search(text_without_phone)
+        if amt_match:
+            val = float(amt_match.group(1).replace(",", ""))
+            if amt_match.group(2):
+                val *= 1000.0
+            amount = val
 
     recipient: Optional[str] = None
-    rec_match = _RECIPIENT_RE.search(cleaned)
-    if rec_match:
-        cand = " ".join(rec_match.group(1).strip().split())
-        if cand.lower() not in {"hela", "pesa", "money", "cash"}:
-            recipient = cand
+    if phone_str:
+        recipient = _normalize_phone(phone_str)
+    else:
+        rec_match = _RECIPIENT_RE.search(text_without_phone)
+        if rec_match:
+            cand = " ".join(rec_match.group(1).strip().split())
+            if cand.lower() not in {"hela", "pesa", "money", "cash"}:
+                recipient = cand
 
     return _ParsedCommand(
         intent="send_money",
@@ -87,8 +162,22 @@ def _extract_command(text: str) -> _ParsedCommand:
         try:
             parsed = _external_parser(text)
             ext_amount = getattr(parsed, "amount", None)
-            final_amount = float(ext_amount) if ext_amount is not None else fb.amount
-            final_recipient = getattr(parsed, "recipient", None) or fb.recipient
+            # Ikiwa parser ya nje ilikosea kuchukua namba ya simu (mfano > 50,000,000 bila neno milioni), tumia fb.amount
+            if ext_amount is not None:
+                cand_amt = float(ext_amount)
+                if fb.amount is not None and cand_amt >= 100_000_000 and "milioni" not in text.lower():
+                    final_amount = fb.amount
+                else:
+                    final_amount = cand_amt
+            else:
+                final_amount = fb.amount
+
+            ext_recipient = getattr(parsed, "recipient", None)
+            if fb.recipient and _PHONE_RE.match(fb.recipient):
+                final_recipient = fb.recipient
+            else:
+                final_recipient = ext_recipient or fb.recipient
+
             final_intent = getattr(parsed, "intent", None) or fb.intent
             final_currency = getattr(parsed, "currency", None) or fb.currency
             return _ParsedCommand(
@@ -183,11 +272,29 @@ class ConversationalPaymentEngine:
         return None
 
     def _dispatch_provider(self, pending: _PendingPayment) -> Dict[str, object]:
-        for method_name in ("send_money", "send_payment", "execute", "charge", "pay"):
-            fn = getattr(self.provider, method_name, None)
-            if callable(fn):
+        amt_int = int(pending.amount) if float(pending.amount).is_integer() else pending.amount
+        fn = getattr(self.provider, "send_money", None)
+        if callable(fn):
+            try:
+                res = fn(amt_int, pending.recipient.phone)
+                if isinstance(res, dict):
+                    return res
+                ref = getattr(res, "reference", None) or getattr(res, "ref", None)
+                summary = getattr(res, "message", None) or str(res)
+                return {
+                    "status": "success",
+                    "provider": getattr(self.provider, "provider_name", pending.provider_name),
+                    "reference": ref,
+                    "detail": summary,
+                }
+            except Exception as exc:
+                return {"status": "failed", "error": str(exc)}
+
+        for method_name in ("send_payment", "execute", "charge", "pay"):
+            m_fn = getattr(self.provider, method_name, None)
+            if callable(m_fn):
                 try:
-                    res = fn(
+                    res = m_fn(
                         recipient=pending.recipient.phone,
                         amount=pending.amount,
                         currency=pending.currency,
@@ -195,14 +302,8 @@ class ConversationalPaymentEngine:
                     if isinstance(res, dict):
                         return res
                     return {"status": "success", "detail": str(res)}
-                except TypeError:
-                    try:
-                        res = fn(pending.recipient.phone, pending.amount)
-                        if isinstance(res, dict):
-                            return res
-                        return {"status": "success", "detail": str(res)}
-                    except Exception as exc:
-                        return {"status": "failed", "error": str(exc)}
+                except Exception as exc:
+                    return {"status": "failed", "error": str(exc)}
 
         return {
             "status": "success",
@@ -340,36 +441,16 @@ class ConversationalPaymentEngine:
             )
             return PaymentFlowResponse(
                 status="needs_clarification",
-                message="Who should receive the money? Niambie jina la mtu aliyesavewa kwenye contacts.",
+                message="Who should receive the money? Niambie jina la mtu aliyesavewa kwenye contacts au namba ya simu.",
                 session_id=session_id,
                 amount=parsed.amount,
                 currency=parsed.currency,
             )
 
         lookup = self.contact_book.find_by_name(parsed.recipient)
-        if lookup.status == "not_found":
-            self._log(
-                event_type="payment_rejected",
-                session_id=session_id,
-                status="error",
-                recipient_name=parsed.recipient,
-                amount=parsed.amount,
-                currency=parsed.currency,
-                detail="contact_not_found",
-            )
-            return PaymentFlowResponse(
-                status="error",
-                message=(
-                    f"Contact '{parsed.recipient}' not found in saved contacts. "
-                    "Hilo jina halipo kwenye namba zilizohifadhiwa."
-                ),
-                session_id=session_id,
-                recipient_name=parsed.recipient,
-                amount=parsed.amount,
-                currency=parsed.currency,
-            )
-
-        if lookup.status == "ambiguous":
+        if lookup.status == "found" and lookup.contact is not None:
+            contact = lookup.contact
+        elif lookup.status == "ambiguous":
             options = ", ".join(f"{c.name} ({c.phone})" for c in lookup.matches)
             self._log(
                 event_type="clarification_requested",
@@ -388,9 +469,36 @@ class ConversationalPaymentEngine:
                 amount=parsed.amount,
                 currency=parsed.currency,
             )
+        else:
+            normalized_phone = _normalize_phone(parsed.recipient)
+            if _PHONE_RE.match(normalized_phone):
+                contact = Contact(
+                    name=normalized_phone,
+                    phone=normalized_phone,
+                    provider="sandbox",
+                )
+            else:
+                self._log(
+                    event_type="payment_rejected",
+                    session_id=session_id,
+                    status="error",
+                    recipient_name=parsed.recipient,
+                    amount=parsed.amount,
+                    currency=parsed.currency,
+                    detail="contact_not_found",
+                )
+                return PaymentFlowResponse(
+                    status="error",
+                    message=(
+                        f"Contact '{parsed.recipient}' not found in saved contacts. "
+                        "Hilo jina halipo kwenye namba zilizohifadhiwa."
+                    ),
+                    session_id=session_id,
+                    recipient_name=parsed.recipient,
+                    amount=parsed.amount,
+                    currency=parsed.currency,
+                )
 
-        contact = lookup.contact
-        assert contact is not None
         provider_name = contact.provider or "sandbox"
 
         if parsed.amount is None:
