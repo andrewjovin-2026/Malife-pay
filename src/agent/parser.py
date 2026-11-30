@@ -34,3 +34,47 @@ def parse_payment_command(text: str) -> PaymentIntent:
     t = text.lower()
     action = "PAY_BILL" if any(w in t for w in ["lipa", "bili", "luku", "bill", "pay"]) else "SEND_MONEY"
     return PaymentIntent(action, extract_amount(text), extract_phone(text), detect_provider(text), text.strip())
+def parse_conversational_command(message: str):
+    cleaned = " ".join(message.strip().split())
+    lowered = cleaned.lower()
+    if "parse_payment_command" in globals():
+        intent_obj = globals()["parse_payment_command"](cleaned)
+        recipient = getattr(intent_obj, "recipient", None)
+        if not recipient:
+            import re
+            rec_match = re.search(
+                r"\b(?:kwenda\s+kwa|kwa|to)\s+([a-zA-Z0-9\s._'-]+?)(?=\s+(?:kiasi|amount|ya|for|tzs|tsh|usd|\d)\b|$)",
+                cleaned,
+                re.IGNORECASE,
+            )
+            if rec_match:
+                cand = " ".join(rec_match.group(1).strip().split())
+                if cand.lower() not in {"hela", "pesa", "money", "cash"}:
+                    recipient = cand
+        amount = getattr(intent_obj, "amount", None)
+        currency = getattr(intent_obj, "currency", None) or ("USD" if ("usd" in lowered or "$" in lowered) else "TZS")
+        raw_intent = getattr(intent_obj, "intent", None) or ("send_money" if recipient or amount else "unknown")
+        return type(
+            "ConversationalPaymentCommand",
+            (),
+            {
+                "intent": raw_intent,
+                "recipient": recipient,
+                "amount": float(amount) if amount is not None else None,
+                "currency": currency,
+                "needs_confirmation": bool(raw_intent == "send_money" and recipient),
+                "raw_text": message,
+            },
+        )()
+    return type(
+        "ConversationalPaymentCommand",
+        (),
+        {
+            "intent": "unknown",
+            "recipient": None,
+            "amount": None,
+            "currency": "TZS",
+            "needs_confirmation": False,
+            "raw_text": message,
+        },
+    )()
