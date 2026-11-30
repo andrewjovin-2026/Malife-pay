@@ -4,6 +4,7 @@ from typing import Dict, Optional
 
 from src.agent.contacts import Contact, ContactBook, build_default_contact_book
 from src.providers.sandbox import SandboxProvider
+from src.security.audit_logger import TransactionEventLogger
 
 try:
     from src.agent.parser import parse_conversational_command as _external_parser
@@ -101,7 +102,7 @@ def _extract_command(text: str) -> _ParsedCommand:
 
 
 class ConversationalPaymentEngine:
-    """Self-contained conversational payment layer over contacts, parser, validator, and sandbox provider."""
+    """Self-contained conversational payment layer over contacts, parser, validator, audit logger, and sandbox provider."""
 
     CONFIRM_WORDS = {"ndiyo", "ndio", "yes", "y", "ok", "okay", "sawa", "poa", "tuma", "confirm"}
     CANCEL_WORDS = {"hapana", "no", "n", "cancel", "acha", "sitaki", "stop"}
@@ -111,13 +112,40 @@ class ConversationalPaymentEngine:
         contact_book: Optional[ContactBook] = None,
         provider: Optional[SandboxProvider] = None,
         validator: Optional[object] = None,
+        event_logger: Optional[TransactionEventLogger] = None,
         max_amount: float = 5_000_000.0,
     ) -> None:
         self.contact_book = contact_book or build_default_contact_book()
         self.provider = provider or SandboxProvider()
         self.validator = validator
+        self.event_logger = event_logger or TransactionEventLogger()
         self.max_amount = max_amount
         self._pending: Dict[str, _PendingPayment] = {}
+
+    def _log(
+        self,
+        event_type: str,
+        session_id: str,
+        status: str,
+        recipient_name: Optional[str] = None,
+        recipient_phone: Optional[str] = None,
+        amount: Optional[float] = None,
+        currency: str = "TZS",
+        provider: Optional[str] = None,
+        detail: Optional[str] = None,
+    ) -> None:
+        if self.event_logger is not None:
+            self.event_logger.record(
+                event_type=event_type,
+                session_id=session_id,
+                status=status,
+                recipient_name=recipient_name,
+                recipient_phone=recipient_phone,
+                amount=amount,
+                currency=currency,
+                provider=provider,
+                detail=detail,
+            )
 
     def _validate_transfer(self, contact: Contact, amount: float, currency: str) -> Optional[str]:
         if amount <= 0:
@@ -169,6 +197,17 @@ class ConversationalPaymentEngine:
             if lowered in self.CONFIRM_WORDS:
                 del self._pending[session_id]
                 receipt = self._dispatch_provider(pending)
+                self._log(
+                    event_type="payment_completed",
+                    session_id=session_id,
+                    status="completed",
+                    recipient_name=pending.recipient.name,
+                    recipient_phone=pending.recipient.phone,
+                    amount=pending.amount,
+                    currency=pending.currency,
+                    provider=pending.provider_name,
+                    detail=str(receipt.get("status", "success")),
+                )
                 return PaymentFlowResponse(
                     status="completed",
                     message=(
@@ -186,6 +225,17 @@ class ConversationalPaymentEngine:
                 )
             if lowered in self.CANCEL_WORDS:
                 del self._pending[session_id]
+                self._log(
+                    event_type="payment_cancelled",
+                    session_id=session_id,
+                    status="cancelled",
+                    recipient_name=pending.recipient.name,
+                    recipient_phone=pending.recipient.phone,
+                    amount=pending.amount,
+                    currency=pending.currency,
+                    provider=pending.provider_name,
+                    detail="cancelled_by_user",
+                )
                 return PaymentFlowResponse(
                     status="cancelled",
                     message=f"Transfer to {pending.recipient.name} cancelled. Muamala umesitishwa.",
@@ -196,6 +246,17 @@ class ConversationalPaymentEngine:
                     currency=pending.currency,
                     provider=pending.provider_name,
                 )
+            self._log(
+                event_type="confirmation_prompted",
+                session_id=session_id,
+                status="needs_confirmation",
+                recipient_name=pending.recipient.name,
+                recipient_phone=pending.recipient.phone,
+                amount=pending.amount,
+                currency=pending.currency,
+                provider=pending.provider_name,
+                detail="awaiting_explicit_confirmation",
+            )
             return PaymentFlowResponse(
                 status="needs_confirmation",
                 message=(
@@ -212,6 +273,13 @@ class ConversationalPaymentEngine:
 
         parsed = _extract_command(text)
         if parsed.intent != "send_money":
+            self._log(
+                event_type="clarification_requested",
+                session_id=session_id,
+                status="needs_clarification",
+                currency=parsed.currency,
+                detail="unrecognized_payment_intent",
+            )
             return PaymentFlowResponse(
                 status="needs_clarification",
                 message=(
@@ -222,6 +290,14 @@ class ConversationalPaymentEngine:
             )
 
         if not parsed.recipient:
+            self._log(
+                event_type="clarification_requested",
+                session_id=session_id,
+                status="needs_clarification",
+                amount=parsed.amount,
+                currency=parsed.currency,
+                detail="missing_recipient",
+            )
             return PaymentFlowResponse(
                 status="needs_clarification",
                 message="Who should receive the money? Niambie jina la mtu aliyesavewa kwenye contacts.",
@@ -232,6 +308,15 @@ class ConversationalPaymentEngine:
 
         lookup = self.contact_book.find_by_name(parsed.recipient)
         if lookup.status == "not_found":
+            self._log(
+                event_type="payment_rejected",
+                session_id=session_id,
+                status="error",
+                recipient_name=parsed.recipient,
+                amount=parsed.amount,
+                currency=parsed.currency,
+                detail="contact_not_found",
+            )
             return PaymentFlowResponse(
                 status="error",
                 message=(
@@ -246,6 +331,15 @@ class ConversationalPaymentEngine:
 
         if lookup.status == "ambiguous":
             options = ", ".join(f"{c.name} ({c.phone})" for c in lookup.matches)
+            self._log(
+                event_type="clarification_requested",
+                session_id=session_id,
+                status="needs_clarification",
+                recipient_name=parsed.recipient,
+                amount=parsed.amount,
+                currency=parsed.currency,
+                detail="ambiguous_contact",
+            )
             return PaymentFlowResponse(
                 status="needs_clarification",
                 message=f"Multiple contacts match '{parsed.recipient}': {options}. Be specific unamlenga yupi.",
@@ -259,6 +353,16 @@ class ConversationalPaymentEngine:
         assert contact is not None
 
         if parsed.amount is None:
+            self._log(
+                event_type="amount_requested",
+                session_id=session_id,
+                status="needs_amount",
+                recipient_name=contact.name,
+                recipient_phone=contact.phone,
+                currency=parsed.currency,
+                provider=contact.provider,
+                detail="missing_amount",
+            )
             return PaymentFlowResponse(
                 status="needs_amount",
                 message=(
@@ -274,6 +378,17 @@ class ConversationalPaymentEngine:
 
         validation_error = self._validate_transfer(contact, parsed.amount, parsed.currency)
         if validation_error:
+            self._log(
+                event_type="payment_rejected",
+                session_id=session_id,
+                status="error",
+                recipient_name=contact.name,
+                recipient_phone=contact.phone,
+                amount=parsed.amount,
+                currency=parsed.currency,
+                provider=contact.provider,
+                detail=validation_error,
+            )
             return PaymentFlowResponse(
                 status="error",
                 message=validation_error,
@@ -291,6 +406,17 @@ class ConversationalPaymentEngine:
             amount=parsed.amount,
             currency=parsed.currency,
             provider_name=provider_name,
+        )
+        self._log(
+            event_type="payment_staged",
+            session_id=session_id,
+            status="needs_confirmation",
+            recipient_name=contact.name,
+            recipient_phone=contact.phone,
+            amount=parsed.amount,
+            currency=parsed.currency,
+            provider=provider_name,
+            detail="awaiting_confirmation",
         )
         return PaymentFlowResponse(
             status="needs_confirmation",

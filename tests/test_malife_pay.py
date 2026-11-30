@@ -1,10 +1,14 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 
 from src.agent.contacts import Contact, ContactBook, build_default_contact_book
 from src.agent.flow import ConversationalPaymentEngine
 from src.agent.parser import parse_conversational_command
 from src.providers.sandbox import SandboxProvider
+from src.security.audit_logger import TransactionEventLogger
 
 
 class _StrictAmbiguousContactBook(ContactBook):
@@ -56,9 +60,11 @@ class TestMalifePayEndToEnd(unittest.TestCase):
                 ),
             ]
         )
+        self.audit_logger = TransactionEventLogger(logger_name="malifepay.test.audit")
         self.engine = ConversationalPaymentEngine(
             contact_book=self.contacts,
             provider=SandboxProvider(),
+            event_logger=self.audit_logger,
         )
 
     def test_send_to_saved_contact_with_confirmation_and_push_ready_flow(self) -> None:
@@ -75,6 +81,10 @@ class TestMalifePayEndToEnd(unittest.TestCase):
         self.assertEqual(step_2.status, "completed")
         self.assertIsNotNone(step_2.receipt)
 
+        event_types = [ev["event_type"] for ev in self.audit_logger.events()]
+        self.assertEqual(event_types, ["payment_staged", "payment_completed"])
+        self.assertEqual(self.audit_logger.events()[-1]["session_id"], "sess-1")
+
     def test_cancel_pending_payment_does_not_execute(self) -> None:
         step_1 = self.engine.handle_message(
             "send 25k to Amina Hassan",
@@ -86,6 +96,7 @@ class TestMalifePayEndToEnd(unittest.TestCase):
         step_2 = self.engine.handle_message("hapana", session_id="sess-2")
         self.assertEqual(step_2.status, "cancelled")
         self.assertIsNone(step_2.receipt)
+        self.assertEqual(self.audit_logger.events()[-1]["event_type"], "payment_cancelled")
 
     def test_missing_amount_prompts_for_amount_cleanly(self) -> None:
         res = self.engine.handle_message(
@@ -94,6 +105,7 @@ class TestMalifePayEndToEnd(unittest.TestCase):
         )
         self.assertEqual(res.status, "needs_amount")
         self.assertEqual(res.recipient_phone, "255712000111")
+        self.assertEqual(self.audit_logger.events()[-1]["event_type"], "amount_requested")
 
     def test_ambiguous_name_asks_clarification_instead_of_guessing(self) -> None:
         self.contacts.add_contact(
@@ -105,6 +117,7 @@ class TestMalifePayEndToEnd(unittest.TestCase):
         )
         self.assertEqual(res.status, "needs_clarification")
         self.assertIsNone(res.receipt)
+        self.assertEqual(self.audit_logger.events()[-1]["detail"], "ambiguous_contact")
 
     def test_unknown_contact_rejected_safely(self) -> None:
         res = self.engine.handle_message(
@@ -113,6 +126,7 @@ class TestMalifePayEndToEnd(unittest.TestCase):
         )
         self.assertEqual(res.status, "error")
         self.assertIsNone(res.receipt)
+        self.assertEqual(self.audit_logger.events()[-1]["event_type"], "payment_rejected")
 
     def test_zero_or_negative_amount_rejected(self) -> None:
         res = self.engine.handle_message(
@@ -121,6 +135,7 @@ class TestMalifePayEndToEnd(unittest.TestCase):
         )
         self.assertEqual(res.status, "error")
         self.assertIsNone(res.receipt)
+        self.assertEqual(self.audit_logger.events()[-1]["event_type"], "payment_rejected")
 
     def test_parser_and_default_contacts_integration(self) -> None:
         default_book = build_default_contact_book()
@@ -131,6 +146,28 @@ class TestMalifePayEndToEnd(unittest.TestCase):
         self.assertEqual(lookup.status, "found")
         self.assertIsNotNone(lookup.contact)
         self.assertEqual(lookup.contact.phone, "255712000111")
+
+    def test_structured_audit_log_writes_valid_jsonl(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_file = Path(tmpdir) / "audit.jsonl"
+            file_logger = TransactionEventLogger(
+                log_file=str(log_file),
+                logger_name="malifepay.file.audit",
+            )
+            engine = ConversationalPaymentEngine(
+                contact_book=self.contacts,
+                provider=SandboxProvider(),
+                event_logger=file_logger,
+            )
+            engine.handle_message("tuma 5000 kwenda kwa Andrew Jovin", session_id="sess-log")
+            engine.handle_message("ndiyo", session_id="sess-log")
+
+            lines = log_file.read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(lines), 2)
+            parsed_events = [json.loads(line) for line in lines]
+            self.assertEqual(parsed_events[0]["event_type"], "payment_staged")
+            self.assertEqual(parsed_events[1]["event_type"], "payment_completed")
+            self.assertEqual(parsed_events[1]["amount"], 5000.0)
 
 
 if __name__ == "__main__":
