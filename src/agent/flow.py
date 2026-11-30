@@ -1,3 +1,4 @@
+from pathlib import Path
 import re
 from dataclasses import dataclass
 from typing import Dict, Optional
@@ -5,6 +6,8 @@ from typing import Dict, Optional
 from src.agent.contacts import Contact, ContactBook, build_default_contact_book
 from src.providers.sandbox import SandboxProvider
 from src.security.audit_logger import TransactionEventLogger
+from src.ml.collector import InteractionCollector
+from src.ml.intent_model import IntentClassifier
 from src.security.guardrails import PaymentSecurityGuardrails
 
 try:
@@ -204,6 +207,7 @@ class ConversationalPaymentEngine:
         validator: Optional[object] = None,
         event_logger: Optional[TransactionEventLogger] = None,
         guardrails: Optional[PaymentSecurityGuardrails] = None,
+        collector: Optional[InteractionCollector] = None,
         max_amount: float = 5_000_000.0,
     ) -> None:
         self.contact_book = contact_book or build_default_contact_book()
@@ -214,8 +218,16 @@ class ConversationalPaymentEngine:
             event_logger=self.event_logger,
             max_amount=max_amount,
         )
+        self.collector = collector if collector is not None else InteractionCollector()
         self.max_amount = max_amount
         self._pending: Dict[str, _PendingPayment] = {}
+        self.intent_classifier: Optional[IntentClassifier] = None
+        model_path = Path("models/intent_model_v1.json")
+        if model_path.exists():
+            try:
+                self.intent_classifier = IntentClassifier.load(str(model_path))
+            except Exception:
+                self.intent_classifier = None
 
     def _log(
         self,
@@ -349,6 +361,17 @@ class ConversationalPaymentEngine:
                     provider=pending.provider_name,
                     detail=str(receipt.get("status", "success")),
                 )
+                if self.collector is not None:
+                    self.collector.record_interaction(
+                        raw_text=text,
+                        session_id=session_id,
+                        outcome_status="completed",
+                        extracted_intent="confirm_payment",
+                        extracted_recipient=pending.recipient.phone,
+                        extracted_amount=pending.amount,
+                        currency=pending.currency,
+                        provider=pending.provider_name,
+                    )
                 return PaymentFlowResponse(
                     status="completed",
                     message=(
@@ -377,6 +400,17 @@ class ConversationalPaymentEngine:
                     provider=pending.provider_name,
                     detail="cancelled_by_user",
                 )
+                if self.collector is not None:
+                    self.collector.record_interaction(
+                        raw_text=text,
+                        session_id=session_id,
+                        outcome_status="cancelled",
+                        extracted_intent="cancel_payment",
+                        extracted_recipient=pending.recipient.phone,
+                        extracted_amount=pending.amount,
+                        currency=pending.currency,
+                        provider=pending.provider_name,
+                    )
                 return PaymentFlowResponse(
                     status="cancelled",
                     message=f"Transfer to {pending.recipient.name} cancelled. Muamala umesitishwa.",
@@ -413,6 +447,15 @@ class ConversationalPaymentEngine:
             )
 
         parsed = _extract_command(text)
+        if parsed.intent != "send_money" and self.intent_classifier is not None and self.intent_classifier.is_trained:
+            pred = self.intent_classifier.predict(text)
+            if pred.intent == "send_money" and pred.confidence >= 0.55:
+                parsed = _ParsedCommand(
+                    intent="send_money",
+                    recipient=parsed.recipient,
+                    amount=parsed.amount,
+                    currency=parsed.currency,
+                )
         if parsed.intent != "send_money":
             self._log(
                 event_type="clarification_requested",
@@ -572,6 +615,17 @@ class ConversationalPaymentEngine:
             provider=provider_name,
             detail="awaiting_confirmation",
         )
+        if self.collector is not None:
+            self.collector.record_interaction(
+                raw_text=text,
+                session_id=session_id,
+                outcome_status="needs_confirmation",
+                extracted_intent=parsed.intent,
+                extracted_recipient=contact.phone,
+                extracted_amount=parsed.amount,
+                currency=parsed.currency,
+                provider=provider_name,
+            )
         return PaymentFlowResponse(
             status="needs_confirmation",
             message=(
