@@ -1,163 +1,331 @@
+import hashlib
+import hmac
 import json
-import sys
-from dataclasses import asdict, is_dataclass
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import logging
+import os
+import re
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any
 from urllib.parse import parse_qs
 
-ROOT = Path(__file__).resolve().parent.parent.parent
-if str(ROOT) not in sys.path:
-    sys.path.insert(0, str(ROOT))
+from fastapi import FastAPI, Header, Request
+from fastapi.responses import JSONResponse, PlainTextResponse
 
-from src.agent.flow import ConversationalPaymentEngine
+logging.basicConfig(level=logging.INFO, format="%(message)s")
+logger = logging.getLogger("malifepay")
 
+WEBHOOK_SECRET = os.getenv("MALIFEPAY_WEBHOOK_SECRET", "change-me-in-production")
+PAYMENT_GATEWAY_URL = os.getenv("MALIFEPAY_GATEWAY_URL", "https://sandbox-gateway.malifepay.local/charge")
+CLEAN_DATASET_PATH = Path(os.getenv("MALIFEPAY_CLEAN_DATASET_PATH", "/var/log/malifepay/clean_dataset.jsonl"))
 
-def _serialize_item(item: Any) -> Any:
-    if item is None or isinstance(item, (str, int, float, bool)):
-        return item
-    if is_dataclass(item) and not isinstance(item, type):
-        return asdict(item)
-    if isinstance(item, dict):
-        return {str(k): _serialize_item(v) for k, v in item.items()}
-    if isinstance(item, (list, tuple)):
-        return [_serialize_item(x) for x in item]
-    if hasattr(item, "__dict__"):
-        return {str(k): _serialize_item(v) for k, v in vars(item).items()}
-    return str(item)
+app = FastAPI(title="MalifePay")
 
+REGISTERED_LINES: dict[str, dict[str, Any]] = {
+    "+255712000111": {"pin": "1234", "name": "Mteja Wa Kwanza", "active": True},
+    "255712000111": {"pin": "1234", "name": "Mteja Wa Kwanza", "active": True},
+}
 
-def _extract_replies_and_meta(raw_reply: Any) -> Tuple[List[str], List[Any]]:
-    if raw_reply is None:
-        return [], []
-    items = list(raw_reply) if isinstance(raw_reply, (list, tuple)) else [raw_reply]
-
-    replies: List[str] = []
-    meta_items: List[Any] = []
-
-    for item in items:
-        meta_items.append(_serialize_item(item))
-        if isinstance(item, dict) and item.get("message") is not None:
-            replies.append(str(item["message"]))
-        elif getattr(item, "message", None) is not None:
-            replies.append(str(getattr(item, "message")))
-        else:
-            replies.append(str(item))
-
-    return replies, meta_items
+ACTIVE_SESSIONS: dict[str, dict[str, Any]] = {}
 
 
-def _parse_incoming_payload(headers: Any, body_bytes: bytes) -> Dict[str, Any]:
-    content_type = str(headers.get("Content-Type") or "").lower()
-    raw_text = body_bytes.decode("utf-8", errors="replace").strip()
-    if not raw_text:
-        return {}
-
-    if "application/x-www-form-urlencoded" in content_type or (
-        "application/json" not in content_type and "=" in raw_text and not raw_text.startswith("{")
-    ):
-        parsed_qs = parse_qs(raw_text, keep_blank_values=True)
-        return {k: v[0] if len(v) == 1 else v for k, v in parsed_qs.items()}
-
-    data = json.loads(raw_text)
-    return data if isinstance(data, dict) else {}
+def log_event(event_type: str, phone: str, status: str, detail: str = "") -> None:
+    payload = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "event_type": event_type,
+        "session_id": phone or "unknown",
+        "status": status,
+        "detail": detail,
+    }
+    logger.info(json.dumps(payload))
 
 
-def _extract_sender_and_text(data: Dict[str, Any]) -> Tuple[str, str]:
-    sender = ""
-    for key in ("from", "sender", "msisdn", "phone", "phone_number", "session_id"):
-        val = data.get(key)
-        if val is not None and str(val).strip():
-            sender = str(val).strip()
-            break
-
-    text = ""
-    for key in ("text", "message", "body", "msg"):
-        val = data.get(key)
-        if val is not None and str(val).strip():
-            text = str(val).strip()
-            break
-
-    return sender or "default-session", text
+def normalize_phone(phone: str) -> str:
+    cleaned = re.sub(r"\s+", "", (phone or "").strip())
+    if cleaned.startswith("0") and len(cleaned) == 10:
+        return "+255" + cleaned[1:]
+    if cleaned.startswith("255") and len(cleaned) == 12:
+        return "+" + cleaned
+    return cleaned
 
 
-def create_handler(engine: ConversationalPaymentEngine):
-    class MalifePayAPIHandler(BaseHTTPRequestHandler):
-        def _send_json(self, status_code: int, payload: Dict[str, Any]) -> None:
-            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            self.send_response(status_code)
-            self.send_header("Content-Type", "application/json; charset=utf-8")
-            self.send_header("Content-Length", str(len(raw)))
-            self.end_headers()
-            self.wfile.write(raw)
-
-        def do_GET(self) -> None:
-            if self.path == "/health":
-                self._send_json(200, {"status": "ok", "service": "malifepay-api"})
-                return
-            self._send_json(404, {"error": "not_found"})
-
-        def do_POST(self) -> None:
-            if self.path not in ("/api/v1/incoming-message", "/api/v1/sms-webhook"):
-                self._send_json(404, {"error": "not_found"})
-                return
-
-            try:
-                content_length = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                self._send_json(400, {"error": "invalid_content_length"})
-                return
-
-            body_bytes = self.rfile.read(content_length)
-            try:
-                data = _parse_incoming_payload(self.headers, body_bytes)
-            except Exception:
-                self._send_json(400, {"error": "invalid_payload"})
-                return
-
-            session_id, text = _extract_sender_and_text(data)
-            if not text:
-                self._send_json(400, {"error": "missing_text", "reply": "Weka ujumbe wa malipo tafadhali."})
-                return
-
-            channel = str(data.get("channel") or ("sms" if self.path.endswith("/sms-webhook") else "simu")).strip()
-
-            try:
-                raw_reply = engine.handle_message(text, session_id)
-            except Exception as exc:
-                self._send_json(500, {"error": "engine_error", "detail": str(exc)})
-                return
-
-            replies, meta_items = _extract_replies_and_meta(raw_reply)
-            self._send_json(
-                200,
-                {
-                    "session_id": session_id,
-                    "from": session_id,
-                    "channel": channel,
-                    "messages": replies,
-                    "reply_text": "\n".join(replies),
-                    "response_data": meta_items,
-                },
-            )
-
-        def log_message(self, format: str, *args: Any) -> None:
-            return
-
-    return MalifePayAPIHandler
+def clean_text(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip())
 
 
-def run_server(host: str = "0.0.0.0", port: int = 8080) -> None:
-    engine = ConversationalPaymentEngine()
-    server = ThreadingHTTPServer((host, port), create_handler(engine))
-    print(f"MalifePay API running on http://{host}:{port} (/api/v1/incoming-message, /api/v1/sms-webhook)")
+def phone_fingerprint(phone: str) -> str:
+    norm = normalize_phone(phone)
+    if not norm:
+        return "unknown"
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def parse_tuma_kwenda(text: str) -> dict[str, str] | None:
+    raw = clean_text(text)
+    lower = raw.lower()
+    if not lower.startswith("tuma ") or " kwenda " not in lower:
+        return None
+    after_tuma = raw[5:].strip()
+    parts = after_tuma.lower().split(" kwenda ", 1)
+    amount_part = clean_text(after_tuma[: len(parts[0])])
+    recipient_part = clean_text(after_tuma[len(parts[0]) + len(" kwenda ") :])
+    if not amount_part or not recipient_part:
+        return None
+    return {"command": "tuma", "amount": amount_part, "recipient": recipient_part}
+
+
+def save_clean_record(
+    channel: str,
+    event_type: str,
+    phone: str,
+    stage: str,
+    status: str,
+    raw_input_text: str = "",
+    parsed_transfer: dict[str, str] | None = None,
+    is_valid_training_sample: bool = False,
+) -> None:
+    cleaned_input = clean_text(raw_input_text)
+    record = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "channel": channel,
+        "event_type": event_type,
+        "line_hash": phone_fingerprint(phone),
+        "stage": stage,
+        "status": status,
+        "cleaned_text": cleaned_input,
+        "parsed_transfer": parsed_transfer,
+        "is_valid_training_sample": is_valid_training_sample,
+    }
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nStopping MalifePay API server...")
-    finally:
-        server.server_close()
+        CLEAN_DATASET_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with CLEAN_DATASET_PATH.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except Exception as exc:
+        logger.info(json.dumps({
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "event_type": "clean_dataset_write_error",
+            "session_id": phone or "unknown",
+            "status": "error",
+            "detail": str(exc),
+        }))
+
+
+def verify_signature(raw_body: bytes, sig_header: str | None) -> bool:
+    if not sig_header:
+        return False
+    expected_hex = hmac.new(WEBHOOK_SECRET.encode("utf-8"), raw_body, hashlib.sha256).hexdigest()
+    provided = sig_header.strip()
+    if provided.startswith("sha256="):
+        provided = provided.split("=", 1)[1].strip()
+    return hmac.compare_digest(expected_hex, provided)
+
+
+def parse_form_body(raw_body: bytes) -> dict[str, str]:
+    parsed = parse_qs(raw_body.decode("utf-8", errors="replace"), keep_blank_values=True)
+    return {k: (v[0] if v else "") for k, v in parsed.items()}
+
+
+def trigger_payment_gateway(phone: str, transfer: dict[str, str]) -> dict[str, Any]:
+    return {
+        "gateway_endpoint": PAYMENT_GATEWAY_URL,
+        "sender_line": phone,
+        "command": transfer["command"],
+        "amount": transfer["amount"],
+        "recipient_kwenda": transfer["recipient"],
+        "gateway_status": "queued_for_execution",
+    }
+
+
+def verify_line_and_pin(phone: str, pin_code: str) -> tuple[bool, str]:
+    line_record = REGISTERED_LINES.get(phone)
+    if not line_record or not line_record.get("active"):
+        ACTIVE_SESSIONS.pop(phone, None)
+        return False, "Line haijasajiliwa. Session closed, anza upya."
+
+    submitted_pin = (pin_code or "").strip()
+    if submitted_pin != str(line_record["pin"]):
+        ACTIVE_SESSIONS.pop(phone, None)
+        return False, "PIN si sahihi. Session closed, anza upya."
+
+    return True, f"Imethibitishwa. Karibu {line_record['name']}."
+
+
+@app.get("/health")
+async def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.post("/api/v1/voice-webhook", response_class=PlainTextResponse)
+async def voice_webhook(
+    request: Request,
+    x_signature_256: str | None = Header(default=None, alias="X-Signature-256"),
+) -> PlainTextResponse:
+    raw_body = await request.body()
+    form_data = parse_form_body(raw_body)
+    callerNumber = form_data.get("callerNumber", "")
+    dtmfDigits = form_data.get("dtmfDigits", "")
+    speechText = form_data.get("speechText", "")
+
+    phone = normalize_phone(callerNumber)
+
+    if not verify_signature(raw_body, x_signature_256):
+        log_event("signature_rejected", phone, "unauthorized", "invalid X-Signature-256")
+        return PlainTextResponse(
+            content='<?xml version="1.0" encoding="UTF-8"?><Response><Say>Unauthorized request.</Say><Reject/></Response>',
+            status_code=401,
+            media_type="application/xml",
+        )
+
+    if not phone or phone not in REGISTERED_LINES:
+        ACTIVE_SESSIONS.pop(phone, None)
+        log_event("line_rejected", phone, "session_closed", "unregistered line")
+        save_clean_record("voice", "line_rejected", phone, "init", "session_closed", speechText, None, False)
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            "<Response>"
+            "<Say>Line haijasajiliwa. Session closed, anza upya.</Say>"
+            "<Reject/>"
+            "</Response>"
+        )
+        return PlainTextResponse(content=xml, media_type="application/xml")
+
+    session = ACTIVE_SESSIONS.get(phone)
+
+    if session is None:
+        ACTIVE_SESSIONS[phone] = {"stage": "await_pin"}
+        log_event("pin_requested", phone, "await_pin", "line auto-detected")
+        save_clean_record("voice", "pin_requested", phone, "await_pin", "active", speechText, None, False)
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            "<Response>"
+            "<Say>Karibu MalifePay. Weka PIN yako ya tarakimu nne kisha bonyeza pound.</Say>"
+            '<GetDigits timeout="8" finishOnKey="#" numDigits="4" callbackUrl="http://64.177.61.166/api/v1/voice-webhook">'
+            "<Say>Enter your PIN now.</Say>"
+            "</GetDigits>"
+            "</Response>"
+        )
+        return PlainTextResponse(content=xml, media_type="application/xml")
+
+    if session.get("stage") == "await_pin":
+        is_valid, status_msg = verify_line_and_pin(phone, dtmfDigits)
+        if not is_valid:
+            log_event("pin_failed", phone, "session_closed", "immediate exit on wrong PIN")
+            save_clean_record("voice", "pin_failed", phone, "await_pin", "session_closed", speechText, None, False)
+            xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                "<Response>"
+                f"<Say>{status_msg}</Say>"
+                "<Reject/>"
+                "</Response>"
+            )
+            return PlainTextResponse(content=xml, media_type="application/xml")
+
+        ACTIVE_SESSIONS[phone] = {"stage": "await_transfer"}
+        log_event("pin_verified", phone, "await_transfer", "ready for tuma and kwenda")
+        save_clean_record("voice", "pin_verified", phone, "await_transfer", "verified", speechText, None, False)
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            "<Response>"
+            f"<Say>{status_msg} Sema au weka maagizo ya tuma na kwenda sasa.</Say>"
+            "</Response>"
+        )
+        return PlainTextResponse(content=xml, media_type="application/xml")
+
+    if session.get("stage") == "await_transfer":
+        transfer = parse_tuma_kwenda(speechText)
+        if not transfer:
+            ACTIVE_SESSIONS.pop(phone, None)
+            log_event("transfer_invalid", phone, "session_closed", "invalid tuma/kwenda format")
+            save_clean_record("voice", "transfer_invalid", phone, "await_transfer", "session_closed", speechText, None, False)
+            xml = (
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                "<Response>"
+                "<Say>Muundo wa tuma na kwenda si sahihi. Session closed, anza upya.</Say>"
+                "<Reject/>"
+                "</Response>"
+            )
+            return PlainTextResponse(content=xml, media_type="application/xml")
+
+        gw_result = trigger_payment_gateway(phone, transfer)
+        ACTIVE_SESSIONS.pop(phone, None)
+        log_event("payment_dispatched", phone, gw_result["gateway_status"], json.dumps(transfer))
+        save_clean_record(
+            "voice",
+            "payment_dispatched",
+            phone,
+            "completed",
+            gw_result["gateway_status"],
+            speechText,
+            transfer,
+            True,
+        )
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            "<Response>"
+            f"<Say>Agizo la tuma {transfer['amount']} kwenda {transfer['recipient']} limepokelewa na kutumwa kwenye payment gateway.</Say>"
+            "</Response>"
+        )
+        return PlainTextResponse(content=xml, media_type="application/xml")
+
+    ACTIVE_SESSIONS.pop(phone, None)
+    log_event("session_reset", phone, "session_closed", "unexpected state")
+    save_clean_record("voice", "session_reset", phone, "reset", "session_closed", speechText, None, False)
+    return PlainTextResponse(
+        content='<?xml version="1.0" encoding="UTF-8"?><Response><Say>Session ended. Anza upya.</Say><Reject/></Response>',
+        media_type="application/xml",
+    )
+
+
+@app.post("/api/v1/sms-webhook")
+async def sms_webhook(
+    request: Request,
+    x_signature_256: str | None = Header(default=None, alias="X-Signature-256"),
+) -> JSONResponse:
+    raw_body = await request.body()
+    if not verify_signature(raw_body, x_signature_256):
+        log_event("sms_signature_rejected", "unknown", "unauthorized", "invalid X-Signature-256")
+        return JSONResponse(status_code=401, content={"error": "unauthorized"})
+
+    payload = json.loads(raw_body.decode("utf-8"))
+    phone = normalize_phone(str(payload.get("from", "")))
+    text = str(payload.get("text", ""))
+    pin_code = str(payload.get("pin", ""))
+
+    if not phone or phone not in REGISTERED_LINES:
+        ACTIVE_SESSIONS.pop(phone, None)
+        log_event("sms_line_rejected", phone, "session_closed", "unregistered line")
+        save_clean_record("sms", "sms_line_rejected", phone, "init", "session_closed", text, None, False)
+        return JSONResponse(status_code=403, content={"status": "session_closed", "reason": "Line haijasajiliwa. Anza upya."})
+
+    is_valid, status_msg = verify_line_and_pin(phone, pin_code)
+    if not is_valid:
+        log_event("sms_pin_failed", phone, "session_closed", "wrong PIN")
+        save_clean_record("sms", "sms_pin_failed", phone, "pin_check", "session_closed", text, None, False)
+        return JSONResponse(status_code=401, content={"status": "session_closed", "reason": status_msg})
+
+    transfer = parse_tuma_kwenda(text)
+    if not transfer:
+        ACTIVE_SESSIONS.pop(phone, None)
+        log_event("sms_transfer_invalid", phone, "session_closed", "invalid tuma/kwenda")
+        save_clean_record("sms", "sms_transfer_invalid", phone, "transfer_parse", "session_closed", text, None, False)
+        return JSONResponse(status_code=400, content={"status": "session_closed", "reason": "Tumia muundo: tuma <kiasi> kwenda <mpokeaji>. Anza upya."})
+
+    gw_result = trigger_payment_gateway(phone, transfer)
+    log_event("sms_payment_dispatched", phone, gw_result["gateway_status"], json.dumps(transfer))
+    save_clean_record(
+        "sms",
+        "sms_payment_dispatched",
+        phone,
+        "completed",
+        gw_result["gateway_status"],
+        text,
+        transfer,
+        True,
+    )
+    return JSONResponse(status_code=200, content={"status": "accepted", "message": status_msg, "gateway": gw_result})
 
 
 if __name__ == "__main__":
-    run_server()
+    import uvicorn
+
+    uvicorn.run(app, host="0.0.0.0", port=8000)
