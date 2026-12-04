@@ -1,3 +1,4 @@
+import json
 import hashlib
 import os
 from datetime import datetime, timezone
@@ -20,6 +21,66 @@ TIER_LIMITS_TZS: dict[TierLevel, float] = {
 
 USERS_DB: dict[str, dict] = {}
 AUDIT_LOGS: list[dict] = []
+
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+_PG_POOL = None
+
+def _get_pg_conn():
+    if not DATABASE_URL:
+        return None
+    import psycopg
+    conn = psycopg.connect(DATABASE_URL, autocommit=True)
+    with conn.cursor() as cur:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS malife_users (
+                phone_hash TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS malife_audit_logs (
+                id SERIAL PRIMARY KEY,
+                payload_json TEXT NOT NULL
+            );
+        """)
+    return conn
+
+def db_get_user(phone_key: str):
+    conn = _get_pg_conn()
+    if conn is None:
+        return db_get_user(phone_key)
+    with conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT payload_json FROM malife_users WHERE phone_hash = %s", (phone_key,))
+            row = cur.fetchone()
+            return json.loads(row[0]) if row else None
+
+def db_set_user(phone_key: str, user_obj: dict) -> None:
+    db_set_user(phone_key, user_obj)
+    conn = _get_pg_conn()
+    if conn is None:
+        return
+    with conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                INSERT INTO malife_users (phone_hash, payload_json)
+                VALUES (%s, %s)
+                ON CONFLICT (phone_hash) DO UPDATE SET payload_json = EXCLUDED.payload_json
+                """,
+                (phone_key, json.dumps(user_obj)),
+            )
+
+def db_add_audit(entry: dict) -> None:
+    db_add_audit(entry)
+    conn = _get_pg_conn()
+    if conn is None:
+        return
+    with conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "INSERT INTO malife_audit_logs (payload_json) VALUES (%s)",
+                (json.dumps(entry),),
+            )
+
 
 
 class ActionRequest(BaseModel):
@@ -45,7 +106,7 @@ def hash_id_number(raw_id: str) -> str:
 
 
 def record_audit(phone: str, event: str, meta: dict) -> None:
-    AUDIT_LOGS.append(
+    db_add_audit(
         {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "phone_masked": mask_phone(phone),
@@ -59,7 +120,7 @@ def get_or_create_user(phone: str, channel: ChannelType) -> dict:
     phone_key = phone.strip()
     if phone_key not in USERS_DB:
         now = datetime.now(timezone.utc).isoformat()
-        USERS_DB[phone_key] = {
+        db_set_user(phone_key, {
             "phone_number": phone_key,
             "full_name": None,
             "kyc_status": "unverified",
@@ -69,9 +130,9 @@ def get_or_create_user(phone: str, channel: ChannelType) -> dict:
             "preferred_channel": channel,
             "created_at": now,
             "updated_at": now,
-        }
+        })
         record_audit(phone_key, "user_created_tier_0", {"channel": channel})
-    return USERS_DB[phone_key]
+    return db_get_user(phone_key)
 
 
 def upgrade_user_by_text_id(phone: str, id_number: str, full_name: Optional[str] = None) -> dict:
