@@ -4,3 +4,4 @@ __pycache__/
 *.jsonl
 logs/
 id_document.pdf
+.venv/
