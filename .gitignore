@@ -3,3 +3,4 @@ __pycache__/
 .env
 *.jsonl
 logs/
+id_document.pdf
